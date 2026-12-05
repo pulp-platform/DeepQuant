@@ -39,6 +39,11 @@ from DeepQuant.Utils.GraphPrinter import (
     GraphModulePrinter,
 )  # Custom Graph Printer
 from DeepQuant.Utils.FxInterpreter import NodeTracer
+from DeepQuant.QuantManipulation.IntegerLowering import (
+    exportIntegerOnnx,
+    integerGraph,
+    lowerToInteger,
+)
 
 
 # ANSI color codes for improved debug output readability
@@ -306,5 +311,14 @@ def exportBrevitas(
     np.savez(outputFile, output=ortOutput)
     print("Output npz: ", ortOutput)
     print(f"Output data saved to {outputFile} ✓")
+
+    ###############################################################################
+    # 5. Integer Graph for Deeploy
+    ###############################################################################
+
+    integerModel = lowerToInteger(integerGraph(fxModelUnified, exampleInput))
+    integerFile = EXPORT_FOLDER / "5_model_integer.onnx"
+    exportIntegerOnnx(integerModel, exampleInput, integerFile, ONNX_OPSET)
+    print(f"Integer graph saved to {integerFile} ✓")
 
     return fxModelUnified  # Return the final optimized FX GraphModule
