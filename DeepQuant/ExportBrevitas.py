@@ -1,8 +1,6 @@
 # Copyright 2025 ETH Zurich and University of Bologna.
 # Licensed under the Apache License, Version 2.0, see LICENSE for details.
 # SPDX-License-Identifier: Apache-2.0
-#
-# Federico Brancasi <fbrancasi@ethz.ch>
 
 import torch
 import torch.nn as nn
@@ -131,7 +129,6 @@ def exportBrevitas(
     # Generate FX graph using the same tracer for consistency
     fxModel = customBrevitasTrace(
         root=transformedModel,  # Transformed model to trace
-        concreteArgs=(exampleInput,),
         tracer=tracer,  # Use same tracer to maintain consistency with transformations
     )
     fxModel.recompile()  # Recompile the FX module to update its forward method
