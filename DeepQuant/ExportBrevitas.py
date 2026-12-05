@@ -46,9 +46,15 @@ BLUE = "\033[94m"
 RED = "\033[31m"
 ENDC = "\033[0m"
 
+# Single LayerNormalization and Gelu nodes; the legacy exporter's highest opset
+ONNX_OPSET = 20
+
 
 def exportBrevitas(
-    model: nn.Module, exampleInput: torch.Tensor, stricTesting: bool = True, debug: bool = False
+    model: nn.Module,
+    exampleInput: torch.Tensor,
+    stricTesting: bool = True,
+    debug: bool = False,
 ) -> nn.Module:
     """
     Export a Brevitas model to an FX GraphModule with unrolled quantization operations.
@@ -202,9 +208,10 @@ def exportBrevitas(
         splitFxModel,
         args=exampleInput,
         f=EXPORT_FOLDER / "3_model_splitted_quant.onnx",
-        opset_version=13,
+        opset_version=ONNX_OPSET,
         keep_initializers_as_inputs=True,
         do_constant_folding=False,
+        dynamo=False,  # Deeploy matches the legacy exporter's Quant/Dequant patterns
     )
 
     # return split_fx_model
@@ -237,9 +244,10 @@ def exportBrevitas(
         args=exampleInput,
         # f=EXPORT_FOLDER / "4_model_dequant_moved.onnx",
         f=onnxFile,
-        opset_version=13,
+        opset_version=ONNX_OPSET,
         keep_initializers_as_inputs=True,
         do_constant_folding=False,
+        dynamo=False,
         input_names=["input"],
         output_names=["output"],
     )
