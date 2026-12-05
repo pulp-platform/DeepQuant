@@ -127,8 +127,10 @@ def deepQuantTestResnet18() -> None:
 
     quantizedModel = prepareResnet18Model()
 
-    trueQuantizedPrediction = torch.argmax(exportedModel(sampleInput)).item()
-    fakeQuantizedPrediction = torch.argmax(quantizedModel(sampleInput)).item()
+    with torch.no_grad():
+        trueQuantizedOutput = exportedModel(sampleInput)
+        fakeQuantizedOutput = quantizedModel(sampleInput)
 
-    assert fakeQuantizedPrediction == trueQuantizedPrediction, "Error: Network predicted different labels"
+    # Many logits tie at the int8 maximum, and the export moves them by a few steps of 1/128
+    torch.testing.assert_close(trueQuantizedOutput, fakeQuantizedOutput, rtol=0, atol=8 / 128)
 
