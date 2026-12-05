@@ -205,7 +205,7 @@ requires-dist = [
     { name = "onnx" },
     { name = "onnxoptimizer" },
     { name = "onnxruntime" },
-    { name = "onnxscript" },
+    { name = "onnxscript", specifier = ">=0.6.2" },
     { name = "pytest" },
     { name = "tabulate" },
     { name = "torch", specifier = ">=2.8.0" },
