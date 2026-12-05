@@ -15,6 +15,30 @@ from onnx.reference.op_run import OpRun
 
 from DeepQuant.QuantManipulation.IntegerOps import DOMAIN, outputRange
 
+f32 = np.float32
+
+
+class Quant(OpRun):
+    op_domain = DOMAIN
+
+    def _run(self, data_in, scale=None, zero_point=None, bit_width=None, signed=None):
+        shifted = data_in.astype(f32) * f32(scale) + f32(zero_point)
+        rounded = np.trunc(shifted + np.where(shifted >= 0, f32(0.5), f32(-0.5)))
+        lo, hi = outputRange(bool(signed), 2 ** int(bit_width))
+        floating = np.issubdtype(data_in.dtype, np.floating)
+        return (np.clip(rounded, lo, hi).astype(data_in.dtype if floating else f32),)
+
+
+class Dequant(OpRun):
+    op_domain = DOMAIN
+
+    def _run(self, data_in, scale=None, zero_point=None, bit_width=None, signed=None):
+        if float(zero_point).is_integer():
+            shifted = (data_in.astype(np.float64) - zero_point).astype(f32)
+        else:
+            shifted = data_in.astype(f32) - f32(zero_point)
+        return ((shifted * f32(scale)).astype(data_in.dtype),)
+
 
 class RequantShift(OpRun):
     op_domain = DOMAIN
@@ -33,4 +57,4 @@ class RequantShift(OpRun):
         return (np.clip(partials[-1] // div, lo, hi).astype(data_in.dtype),)
 
 
-OPS = [RequantShift]
+OPS = [Quant, Dequant, RequantShift]
