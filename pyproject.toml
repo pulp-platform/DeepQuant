@@ -18,10 +18,9 @@ authors = [
     {name = "Federico Brancasi", email = "fbrancasi@ethz.ch"},
 ]
 dependencies = [
-    "torch==2.8.0",
+    "torch>=2.8.0",
     "torchvision>=0.23.0",
-    "torchaudio==2.8.0",
-    "brevitas==0.12.1",
+    "brevitas>=0.12.1",
     "torchmetrics",
     "black",
     "isort",

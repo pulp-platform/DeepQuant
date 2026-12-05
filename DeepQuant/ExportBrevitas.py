@@ -220,6 +220,7 @@ def exportBrevitas(
         opset_version=opsetVersion,
         keep_initializers_as_inputs=True,
         do_constant_folding=False,
+        dynamo=False,  # Deeploy matches the legacy exporter's Quant/Dequant patterns
     )
 
     # return split_fx_model
@@ -255,6 +256,7 @@ def exportBrevitas(
         opset_version=opsetVersion,
         keep_initializers_as_inputs=True,
         do_constant_folding=False,
+        dynamo=False,
         input_names=["input"],
         output_names=["output"],
     )
