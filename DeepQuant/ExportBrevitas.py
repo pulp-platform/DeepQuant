@@ -7,7 +7,6 @@
 import torch
 import torch.nn as nn
 from pathlib import Path
-from torch.onnx._constants import ONNX_MAX_OPSET, ONNX_MIN_OPSET
 
 from DeepQuant.Injects.Transformations import (
     LinearTransformation,  # Transformation for quantized linear layers (QuantLinear, QuantConv2d)
@@ -49,13 +48,15 @@ BLUE = "\033[94m"
 RED = "\033[31m"
 ENDC = "\033[0m"
 
+# Single LayerNormalization and Gelu nodes; the legacy exporter's highest opset
+ONNX_OPSET = 20
+
 
 def exportBrevitas(
     model: nn.Module,
     exampleInput: torch.Tensor,
     stricTesting: bool = True,
     debug: bool = False,
-    opsetVersion: int = 13,
 ) -> nn.Module:
     """
     Export a Brevitas model to an FX GraphModule with unrolled quantization operations.
@@ -68,17 +69,10 @@ def exportBrevitas(
         model: The Brevitas-based model to export.
         example_input: A representative input tensor for shape tracing.
         debug: If True, prints transformation progress information.
-        opsetVersion: ONNX opset of both exports; LayerNormalization needs 17, Gelu 20.
 
     Returns:
         nn.Module: An FX GraphModule with explicit quantization operations.
     """
-
-    if not ONNX_MIN_OPSET <= opsetVersion <= ONNX_MAX_OPSET:
-        raise ValueError(
-            f"torch {torch.__version__} exports ONNX opsets {ONNX_MIN_OPSET} to "
-            f"{ONNX_MAX_OPSET}, so it cannot export opset {opsetVersion}."
-        )
 
     EXPORT_FOLDER = Path().cwd()
     if Path().cwd().name == "DeepQuant":
@@ -217,7 +211,7 @@ def exportBrevitas(
         splitFxModel,
         args=exampleInput,
         f=EXPORT_FOLDER / "3_model_splitted_quant.onnx",
-        opset_version=opsetVersion,
+        opset_version=ONNX_OPSET,
         keep_initializers_as_inputs=True,
         do_constant_folding=False,
         dynamo=False,  # Deeploy matches the legacy exporter's Quant/Dequant patterns
@@ -253,7 +247,7 @@ def exportBrevitas(
         args=exampleInput,
         # f=EXPORT_FOLDER / "4_model_dequant_moved.onnx",
         f=onnxFile,
-        opset_version=opsetVersion,
+        opset_version=ONNX_OPSET,
         keep_initializers_as_inputs=True,
         do_constant_folding=False,
         dynamo=False,
