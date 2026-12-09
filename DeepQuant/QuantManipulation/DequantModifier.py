@@ -8,10 +8,12 @@ into a single final dequant node after the linear wrappedInnerForwardImpl.
 
 Key steps:
   1) Rewire the linear's wrappedInnerForwardImpl to the quant nodes of its input, weight and
-     bias, looking through shape-only ops between the input dequant and the linear.
+     bias, looking through the ops between the input dequant and the linear that commute with
+     it: shape-only ops and no-op modules, max pools, and zero pads when the zero point is 0.
   2) Insert one Dequant node after the linear. It reuses the bias dequant parameters, or uses
      input scale times weight scale when the bias is not quantized; an unquantized bias is
-     then added after the Dequant.
+     then added after the Dequant. An eval-mode BatchNorm that follows a convolution is
+     folded into this Dequant's scale and the bias added after it.
   3) Remove the old dequant nodes once they have no more users.
   4) Recompile the FX GraphModule so that the generated forward code no longer references
      the removed nodes.
@@ -25,6 +27,7 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 import torch.fx as fx
+import torch.nn as nn
 
 from DeepQuant.QuantManipulation.QuantDequantNodes import Dequant
 from DeepQuant.QuantManipulation.QuantNodesDivider import quant_tensor_value
@@ -36,6 +39,17 @@ CHECK = " ✓"
 ARROW = " ›"
 
 SHAPE_METHODS = ("view", "reshape", "flatten")
+DROPOUTS = (
+    nn.Dropout,
+    nn.Dropout1d,
+    nn.Dropout2d,
+    nn.Dropout3d,
+    nn.AlphaDropout,
+    nn.FeatureAlphaDropout,
+)
+MAX_POOLS = (nn.MaxPool1d, nn.MaxPool2d, nn.MaxPool3d)
+CONSTANT_PADS = (nn.ConstantPad1d, nn.ConstantPad2d, nn.ConstantPad3d)
+BATCH_NORMS = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)
 
 
 def isDequant(fxModel: fx.GraphModule, node: Any) -> bool:
@@ -55,16 +69,66 @@ def isShapeOp(node: Any) -> bool:
     )
 
 
+def passThrough(fxModel: fx.GraphModule, node: Any) -> Optional[str]:
+    """Return how ``node`` commutes with a Dequant before it: "shape", "maxPool", "zeroPad" or None."""
+    if isShapeOp(node):
+        return "shape"
+    if getattr(node, "op", None) != "call_module":
+        return None
+    module = fxModel.get_submodule(node.target)
+    if isinstance(module, (nn.Identity, nn.Flatten)) or (
+        isinstance(module, DROPOUTS) and not module.training
+    ):
+        return "shape"
+    if isinstance(module, MAX_POOLS) and not module.return_indices:
+        return "maxPool"
+    if isinstance(module, CONSTANT_PADS) and module.value == 0:
+        return "zeroPad"
+    return None
+
+
 def findDequant(
     fxModel: fx.GraphModule, node: Any
 ) -> Tuple[Optional[fx.Node], List[fx.Node]]:
     chain = []
     while not isDequant(fxModel, node):
-        if not isShapeOp(node):
+        kind = passThrough(fxModel, node)
+        if kind is None:
             return None, []
-        chain.append(node)
+        chain.append((node, kind))
         node = node.args[0]
-    return node, chain[::-1]
+    dequant = fxModel.get_submodule(node.target)
+    kinds = {kind for _, kind in chain}
+    if "zeroPad" in kinds and not isZero(dequant.zero_point):
+        return None, []
+    if "maxPool" in kinds and not bool(torch.all(torch.as_tensor(dequant.scale) > 0)):
+        return None, []
+    return node, [link for link, _ in chain[::-1]]
+
+
+def foldableBatchNorm(
+    fxModel: fx.GraphModule, node: fx.Node, layer: nn.Module
+) -> Optional[Tuple[fx.Node, torch.Tensor, torch.Tensor]]:
+    """Return a convolution's only user if it is an eval-mode BatchNorm, with its per-channel factor and shift."""
+    users = list(node.users)
+    if len(users) != 1 or users[0].op != "call_module" or layer.weight.dim() < 3:
+        return None
+    norm = fxModel.get_submodule(users[0].target)
+    if (
+        not isinstance(norm, BATCH_NORMS)
+        or norm.training
+        or norm.running_var is None
+        or norm.num_features != layer.weight.shape[0]
+    ):
+        return None
+    with torch.no_grad():
+        factor = torch.rsqrt(norm.running_var.double() + norm.eps)
+        if norm.weight is not None:
+            factor = factor * norm.weight.double()
+        shift = -norm.running_mean.double() * factor
+        if norm.bias is not None:
+            shift = shift + norm.bias.double()
+    return users[0], factor.float(), shift.float()
 
 
 def isZero(value: Any) -> bool:
@@ -100,10 +164,13 @@ def unifyLinearDequants(fxModel: fx.GraphModule, debug: bool = False) -> fx.Grap
     Unify the linear dequant nodes (input, weight, bias) into a single final dequant node.
 
     This transformation:
-      * Redirects the linear's inputs to the quant nodes (removing input_dequant, weight_dequant).
+      * Redirects the linear's inputs to the quant nodes (removing input_dequant, weight_dequant),
+        repeating the ops between the input dequant and the linear that commute with it.
       * Uses the quantized bias, or adds an unquantized bias after the new Dequant node.
       * Creates a new Dequant node after the linear operation, with the bias dequant parameters
         or with input scale times weight scale.
+      * Folds an eval-mode BatchNorm after a convolution into the new Dequant's scale and the
+        bias added after it.
       * Erases the old dequant nodes that have no users left.
       * Recompiles the graph so the final forward does not reference removed nodes.
 
@@ -159,6 +226,21 @@ def unifyLinearDequants(fxModel: fx.GraphModule, debug: bool = False) -> fx.Grap
                 f"Dequant not moved past {node.target}: no quantized bias, and its zero points or input scale are not supported."
             )
             continue
+
+        batchNorm = foldableBatchNorm(fxModel, node, layer)
+        if (
+            batchNorm is not None
+            and floatBias is not None
+            and floatBias.op != "get_attr"
+        ):
+            batchNorm = None
+        foldedBias = None
+        if floatBias is not None and floatBias.op == "get_attr":
+            foldedBias = fetchAttr(fxModel, floatBias.target).detach().reshape(-1)
+        if batchNorm is not None:
+            _, factor, shift = batchNorm
+            scale = torch.as_tensor(scale).detach().reshape(-1) * factor
+            foldedBias = shift if foldedBias is None else foldedBias * factor + shift
         scale, zeroPoint = toChannels(scale, shape), toChannels(zeroPoint, shape)
 
         quantInput = inputDequant.args[0]
@@ -193,22 +275,20 @@ def unifyLinearDequants(fxModel: fx.GraphModule, debug: bool = False) -> fx.Grap
             newDequantNode = graph.call_module(dequantName, args=(node,))
         output = newDequantNode
 
-        if floatBias is not None:
+        if floatBias is not None or foldedBias is not None:
             with graph.inserting_after(newDequantNode):
-                if floatBias.op == "get_attr":
-                    biasName = uniqueName(fxModel, baseName + "_float_bias")
-                    fxModel.register_buffer(
-                        biasName,
-                        fetchAttr(fxModel, floatBias.target)
-                        .detach()
-                        .reshape(shape)
-                        .clone(),
-                    )
-                    biasValue = graph.get_attr(biasName)
-                else:
+                if foldedBias is None:
                     biasValue = graph.call_method("reshape", (floatBias, shape))
+                else:
+                    biasName = uniqueName(fxModel, baseName + "_float_bias")
+                    fxModel.register_buffer(biasName, foldedBias.reshape(shape).clone())
+                    biasValue = graph.get_attr(biasName)
             with graph.inserting_after(biasValue):
                 output = graph.call_function(operator.add, (newDequantNode, biasValue))
+
+        if batchNorm is not None:
+            batchNorm[0].replace_all_uses_with(output)
+            graph.erase_node(batchNorm[0])
 
         for user in list(node.users):
             if user is not newDequantNode:
