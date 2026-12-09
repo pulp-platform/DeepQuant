@@ -291,8 +291,10 @@ def _fixedPoint(M, zIn, zOut: int, xRange, offset: np.ndarray):
     return None
 
 
-def _isSameGrid(node, bits: int, signed: bool) -> bool:
-    return _isOp(node, QUANT) and (node.args[3], bool(node.args[4])) == (bits, signed)
+def _fitsLevels(gm: fx.GraphModule, node, bits: int, signed: bool) -> bool:
+    lo, hi = _range(gm, node)
+    levelLo, levelHi = _levels(bits, signed)
+    return levelLo <= float(np.min(lo)) and float(np.max(hi)) <= levelHi
 
 
 class _Constants:
@@ -341,7 +343,7 @@ def _replaceWithRequantShift(gm, constants, dq, q, add=None, bias=None) -> bool:
         bias is None
         and identity
         and not np.any(addVec)
-        and _isSameGrid(x, bits, signed)
+        and _fitsLevels(gm, x, bits, signed)
     ):
         q.replace_all_uses_with(x)
         for node in removed:

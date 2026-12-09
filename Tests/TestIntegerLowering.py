@@ -75,14 +75,44 @@ class PerChannelCNN(nn.Module):
         return self.classifier(x.view(x.size(0), -1))
 
 
+class RepeatedQuantCNN(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputQuant = qnn.QuantIdentity(return_quant_tensor=True)
+        self.conv = qnn.QuantConv2d(
+            1,
+            8,
+            3,
+            padding=1,
+            bias=True,
+            bias_quant=Int32Bias,
+            output_quant=Int8ActPerTensorFloat,
+            return_quant_tensor=True,
+        )
+        self.requant = qnn.QuantIdentity(
+            act_quant=Int8ActPerTensorFloat, return_quant_tensor=True
+        )
+        self.classifier = qnn.QuantLinear(
+            8 * 8 * 8, 10, bias=True, bias_quant=Int32Bias
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.requant(self.conv(self.inputQuant(x)))
+        return self.classifier(x.view(x.size(0), -1))
+
+
 def exportInteger(
-    model: nn.Module, folder: Path, monkeypatch: pytest.MonkeyPatch
+    model: nn.Module,
+    folder: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    calibrate: bool = True,
 ) -> onnx.ModelProto:
     torch.manual_seed(0)
     model.eval()
-    with torch.no_grad(), calibration_mode(model):
-        for _ in range(4):
-            model(torch.randn(4, 1, 8, 8))
+    if calibrate:
+        with torch.no_grad(), calibration_mode(model):
+            for _ in range(4):
+                model(torch.randn(4, 1, 8, 8))
     x = torch.randn(1, 1, 8, 8)
     with torch.no_grad():
         fakeQuantised = getattr(model(x), "value", model(x)).numpy()
@@ -114,6 +144,18 @@ def requantisationsAreFused(proto: onnx.ModelProto) -> bool:
     )
 
 
+def identityRequantShifts(proto: onnx.ModelProto) -> int:
+    initializers = {i.name: numpy_helper.to_array(i) for i in proto.graph.initializer}
+    count = 0
+    for node in proto.graph.node:
+        if node.op_type == "RequantShift":
+            div = next(a.t for a in node.attribute if a.name == "div")
+            count += bool(
+                np.all(initializers[node.input[1]] == numpy_helper.to_array(div))
+            )
+    return count
+
+
 @pytest.mark.SingleLayerTests
 def deepQuantTestIntegerLowering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -137,4 +179,13 @@ def deepQuantTestPerChannelRequant(
     requant = next(node for node in proto.graph.node if node.op_type == "RequantShift")
     assert len(conv.input) == 2 and requant.input[0] == conv.output[0]
     assert len(np.unique(initializers[requant.input[1]])) > 1
+    assert requantisationsAreFused(proto)
+
+
+@pytest.mark.SingleLayerTests
+def deepQuantTestIdentityRequantRemoved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proto = exportInteger(RepeatedQuantCNN(), tmp_path, monkeypatch, calibrate=False)
+    assert identityRequantShifts(proto) == 0
     assert requantisationsAreFused(proto)
