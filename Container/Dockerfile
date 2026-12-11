@@ -13,9 +13,9 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 
 ENV UV_CACHE_DIR=/opt/uv-cache
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv
 
-RUN uv venv /opt/venv \
-    && uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --no-install-project
 
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
