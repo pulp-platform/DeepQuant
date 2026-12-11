@@ -127,8 +127,10 @@ def deepQuantTestResnet18() -> None:
 
     quantizedModel = prepareResnet18Model()
 
-    trueQuantizedPrediction = torch.argmax(exportedModel(sampleInput)).item()
-    fakeQuantizedPrediction = torch.argmax(quantizedModel(sampleInput)).item()
+    # In float32 the fake-quantised convolutions round differently on each CPU, so compare in float64
+    with torch.no_grad():
+        trueQuantizedOutput = exportedModel.double()(sampleInput.double())
+        fakeQuantizedOutput = quantizedModel.double()(sampleInput.double())
 
-    assert fakeQuantizedPrediction == trueQuantizedPrediction, "Error: Network predicted different labels"
+    torch.testing.assert_close(trueQuantizedOutput, fakeQuantizedOutput, rtol=0, atol=0)
 
