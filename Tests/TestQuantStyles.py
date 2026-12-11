@@ -16,6 +16,7 @@ from brevitas.quant.scaled_int import (
 )
 
 from DeepQuant.ExportBrevitas import exportBrevitas
+from DeepQuant.QuantManipulation.DequantModifier import passThrough
 from DeepQuant.QuantManipulation.QuantDequantNodes import Dequant, Quant
 
 
@@ -28,6 +29,8 @@ def assertIntegerLayers(fxModel: nn.Module, count: int) -> None:
     assert len(layers) == count
     for node in layers:
         for arg in node.args[:2]:
+            while passThrough(fxModel, arg) is not None:
+                arg = arg.args[0]
             assert isinstance(
                 fxModel.get_submodule(arg.target), Quant
             ), f"{node.target} reads {arg.name}"
@@ -222,6 +225,70 @@ class PerChannelCNN(nn.Module):
         return self.classifier(x.view(x.size(0), -1))
 
 
+class IdentityCNN(nn.Module):
+    """A BatchNorm folded into its convolution leaves an nn.Identity, as with fuse_modules."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputQuant = qnn.QuantIdentity(return_quant_tensor=True)
+        self.conv1 = qnn.QuantConv2d(
+            1,
+            8,
+            3,
+            padding=1,
+            bias=True,
+            bias_quant=Int32Bias,
+            output_quant=Int8ActPerTensorFloat,
+            return_quant_tensor=True,
+        )
+        self.norm1 = nn.Identity()
+        self.conv2 = qnn.QuantConv2d(
+            8,
+            4,
+            1,
+            bias=True,
+            bias_quant=Int32Bias,
+            output_quant=Int8ActPerTensorFloat,
+            return_quant_tensor=True,
+        )
+        self.flatten = nn.Flatten()
+        self.classifier = qnn.QuantLinear(
+            4 * 8 * 8, 10, bias=True, bias_quant=Int32Bias
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.norm1(self.conv1(self.inputQuant(x)))
+        return self.classifier(self.flatten(self.conv2(x)))
+
+
+class PadPoolBatchNormCNN(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputQuant = qnn.QuantIdentity(return_quant_tensor=True)
+        self.pad1 = nn.ZeroPad2d((1, 2, 0, 0))
+        self.conv1 = qnn.QuantConv2d(1, 4, (1, 4), bias=True, return_quant_tensor=True)
+        self.bn1 = nn.BatchNorm2d(4)
+        self.relu1 = qnn.QuantReLU(return_quant_tensor=True)
+        self.pool1 = nn.MaxPool2d((1, 2))
+        self.pad2 = nn.ZeroPad2d((3, 4, 0, 0))
+        self.conv2 = qnn.QuantConv2d(4, 8, (1, 8), bias=True, return_quant_tensor=True)
+        self.bn2 = nn.BatchNorm2d(8)
+        self.relu2 = qnn.QuantReLU(return_quant_tensor=True)
+        self.flatten = nn.Flatten()
+        self.classifier = qnn.QuantLinear(8 * 4 * 8, 10, bias=True)
+        with torch.no_grad():
+            for norm in (self.bn1, self.bn2):
+                norm.running_mean.uniform_(-0.5, 0.5)
+                norm.running_var.uniform_(0.5, 2.0)
+                norm.weight.uniform_(0.5, 1.5)
+                norm.bias.uniform_(-0.5, 0.5)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.pool1(self.relu1(self.bn1(self.conv1(self.pad1(self.inputQuant(x))))))
+        x = self.relu2(self.bn2(self.conv2(self.pad2(x))))
+        return self.classifier(self.flatten(x))
+
+
 @pytest.mark.SingleLayerTests
 def deepQuantTestUpstreamInputQuant() -> None:
     assertIntegerLayers(export(UpstreamInputQuantNet(), torch.randn(1, 4, 16)), 1)
@@ -265,3 +332,16 @@ def deepQuantTestUpstreamQuantCNN() -> None:
 @pytest.mark.SingleLayerTests
 def deepQuantTestPerChannelWeights() -> None:
     assertIntegerLayers(export(PerChannelCNN(), torch.randn(1, 1, 8, 8)), 2)
+
+
+@pytest.mark.ModelTests
+def deepQuantTestIdentityModules() -> None:
+    assertIntegerLayers(export(IdentityCNN(), torch.randn(1, 1, 8, 8)), 3)
+
+
+@pytest.mark.ModelTests
+def deepQuantTestPadPoolBatchNorm() -> None:
+    torch.manual_seed(0)
+    fxModel = export(PadPoolBatchNormCNN(), torch.randn(1, 1, 4, 16))
+    assertIntegerLayers(fxModel, 3)
+    assert not any(isinstance(m, nn.BatchNorm2d) for m in fxModel.modules())
