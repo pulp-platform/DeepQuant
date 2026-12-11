@@ -127,10 +127,10 @@ def deepQuantTestResnet18() -> None:
 
     quantizedModel = prepareResnet18Model()
 
+    # In float32 the fake-quantised convolutions round differently on each CPU, so compare in float64
     with torch.no_grad():
-        trueQuantizedOutput = exportedModel(sampleInput)
-        fakeQuantizedOutput = quantizedModel(sampleInput)
+        trueQuantizedOutput = exportedModel.double()(sampleInput.double())
+        fakeQuantizedOutput = quantizedModel.double()(sampleInput.double())
 
-    # Many logits tie at the int8 maximum, and the export moves them by a few steps of 1/128
-    torch.testing.assert_close(trueQuantizedOutput, fakeQuantizedOutput, rtol=0, atol=8 / 128)
+    torch.testing.assert_close(trueQuantizedOutput, fakeQuantizedOutput, rtol=0, atol=0)
 
